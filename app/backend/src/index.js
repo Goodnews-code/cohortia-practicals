@@ -40,6 +40,7 @@ import { errorHandler } from './middleware/errorHandler.js';
 import { authMiddleware } from './middleware/auth.js';
 import { apiOriginMiddleware, assertApiOriginSecretConfigured } from './middleware/apiOrigin.js';
 import { getJwtSecret } from './lib/jwtSecret.js';
+import { executeTerminalRequest } from './lib/terminalRunner.js';
 import { randomUUID } from 'node:crypto';
 
 const app = new Hono();
@@ -82,6 +83,27 @@ const healthCheck = (c) => {
 // browser and Cloudflare proxy the same lightweight readiness check.
 app.get('/health', healthCheck);
 app.get('/api/v1/health', healthCheck);
+
+// Unified terminal execution endpoint (for Render Docker deployments and standalone preview).
+// Child processes run in a temporary directory with process.env secrets stripped.
+app.post('/api/terminal/run', async (c) => {
+  if (process.env.COHORTIA_TERMINAL_RUNNER_ENABLED === 'false') {
+    return c.json({ ok: false, stdout: '', stderr: 'Terminal runner is disabled.', exitCode: 1, executedCommand: '' }, 503);
+  }
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const result = await executeTerminalRequest(body);
+    return c.json(result, 200);
+  } catch (err) {
+    return c.json({
+      ok: false,
+      stdout: '',
+      stderr: err instanceof Error ? err.message : 'Terminal runner error',
+      exitCode: 1,
+      executedCommand: '',
+    }, 400);
+  }
+});
 
 app.use('/api/v1/*', createCsrfMiddleware());
 
