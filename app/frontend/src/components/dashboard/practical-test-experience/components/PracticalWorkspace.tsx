@@ -117,21 +117,20 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
   const isNativeSource = isCSource || isCppSource;
   const isPythonRepl = manifest.type === 'terminal' && !isNativeSource;
   const [terminalInput, setTerminalInput] = useState('');
+  const [isRunningTerminal, setIsRunningTerminal] = useState(false);
   const [terminalHistory, setTerminalHistory] = useState<TerminalEntry[]>([
     {
       type: 'system',
       text:
         isNativeSource
-          ? `${isCppSource ? 'C++' : 'C'} compiler ready\nActive source: ${activeFileName}`
-          : isPythonRepl
-          ? 'Python 3.12.0 (safe interactive REPL)\nType "help", "copyright", "credits" or "license" for more info.'
+          ? `${isCppSource ? 'C++' : 'C'} terminal ready • Active source: ${activeFileName}`
           : manifest.type === 'binary_search'
           ? 'Algorithms Engine: Binary Search Simulation\nSorted array loaded: [2, 5, 8, 12, 16, 23, 38, 56, 72, 91]'
           : manifest.type === 'sorting'
           ? 'Sorting Visualizer: Bubble Sort\nInitial array: [5, 2, 8, 1, 9, 3]'
           : manifest.type === 'sql'
           ? 'SQL Query Engine: SQLite 3.42.0\nDatabase: catalog.db • Table: Products (7 rows)'
-          : 'CS50 Safe Terminal v2.4 (isolated simulation mode)',
+          : `Unified Terminal ready • Active file: ${activeFileName}`,
     },
   ]);
   const [commandHistory, setCommandHistory] = useState<string[]>([]);
@@ -325,33 +324,13 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
     }
   };
 
-  // Handle running code or terminal commands safely
-  const handleExecuteCommand = (rawCmd: string) => {
-    const cmd = rawCmd.trim();
-    if (!cmd) return;
-
-    setCommandHistory((prev) => [...prev, cmd]);
-    setHistoryIndex(-1);
-
+  const executeSimulatedFallback = (cmd: string) => {
     const isRepl = isPythonRepl;
-    const isSql = manifest.type === 'sql';
-    const promptPrefix = isRepl ? '>>> ' : isSql ? 'sqlite> ' : '$ ';
-
+    const promptPrefix = isRepl ? '>>> ' : '$ ';
     const newHistory: TerminalEntry[] = [...terminalHistory, { type: 'input', text: `${promptPrefix}${cmd}` }];
 
     let outText = '';
     let outType: 'output' | 'error' | 'system' = 'output';
-
-    if (cmd === 'clear') {
-      setTerminalHistory([]);
-      setTerminalInput('');
-      return;
-    }
-
-    if (isSql) {
-      handleExecuteSql(cmd);
-      return;
-    }
 
     if (isRepl) {
       if (cmd === 'import this') {
@@ -399,23 +378,10 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
         outText = `NameError: name '${cmd}' is not defined. Try print("${cmd}")`;
       }
     } else {
-      // C program commands
       if (cmd.startsWith('clang') || cmd.startsWith('gcc')) {
         const sourceFile = cmd.match(/\b[\w./-]+\.(?:c|cpp|cc|cxx)\b/i)?.[0];
-        if (sourceFile?.includes('calculator.c')) {
-          outText = '✓ clang calculator.c -o calculator: compiled cleanly (0 errors, 0 warnings).\nBinary generated: calculator (ELF 64-bit)';
-        } else if (sourceFile?.includes('grades.c')) {
-          outText = '✓ clang grades.c -o grades: compiled cleanly.\nBinary generated: grades';
-        } else if (sourceFile?.includes('student_records.c')) {
-          outText = '✓ clang student_records.c -o student_records: compiled cleanly.\nBinary generated: student_records';
-        } else if (sourceFile?.includes('sort.c')) {
-          outText = '✓ clang sort.c -o sort: compiled cleanly.\nBinary generated: sort';
-        } else if (sourceFile?.includes('binary_search.c')) {
-          outText = '✓ clang binary_search.c -o binary_search: compiled cleanly.\nBinary generated: binary_search';
-        } else {
-          const executableName = cmd.match(/-o\s+([^\s]+)/)?.[1] || sourceFile?.replace(/\.[^.]+$/, '') || 'program';
-          outText = `✓ ${cmd}: simulated compilation successful.\nBinary generated: ${executableName}`;
-        }
+        const executableName = cmd.match(/-o\s+([^\s]+)/)?.[1] || sourceFile?.replace(/\.[^.]+$/, '') || 'program';
+        outText = `✓ ${cmd}: simulated compilation successful.\nBinary generated: ${executableName}`;
       } else if (cmd === './hello' || cmd === 'hello' || cmd === `./${activeFileName.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '')}`) {
         const cCode = filesContent[activeFileName] || '';
         outText = simulateCProgramOutput(cCode);
@@ -435,13 +401,13 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
         outText = `Target 23 found at index 5!\nVerified in 3 comparisons (O(log n) efficiency).`;
         handleRunBinarySearchTracer();
       } else if (cmd === 'ls') {
-        outText = Object.keys(filesContent).join('  ') + '  hello*  calculator*  grades*  sort*  binary_search*';
+        outText = Object.keys(filesContent).join('  ');
       } else if (cmd.startsWith('cat ')) {
         const target = cmd.slice(4).trim();
         outText = filesContent[target] || `cat: ${target}: No such file`;
       } else {
         outType = 'error';
-        outText = `bash: ${cmd}: command not found. Try: clang, ./hello, ./calculator, ./grades, ./sort, ./binary_search, ls, clear`;
+        outText = `bash: ${cmd}: command not found (simulator fallback; start dev server for full script execution)`;
       }
     }
 
@@ -449,10 +415,99 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
       newHistory.push({ type: outType, text: outText });
     }
     setTerminalHistory(newHistory);
+    onCommandRun?.(cmd, outText);
+  };
+
+  const runViaUnifiedTerminal = async (payload: { action: 'run' | 'command'; command?: string }): Promise<boolean> => {
+    setIsRunningTerminal(true);
+    try {
+      const terminalEndpoint = import.meta.env.VITE_TERMINAL_RUNNER_URL || '/api/terminal/run';
+      const response = await fetch(terminalEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          files: filesContent,
+          activeFile: activeFileName,
+          action: payload.action,
+          command: payload.command,
+        }),
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        return false;
+      }
+
+      const result = (await response.json()) as {
+        ok: boolean;
+        stdout: string;
+        stderr: string;
+        exitCode: number;
+        executedCommand: string;
+      };
+
+      const cmdLabel = result.executedCommand || payload.command || activeFileName;
+      const entries: TerminalEntry[] = [
+        { type: 'input', text: `$ ${cmdLabel}` },
+      ];
+
+      if (result.stdout) {
+        entries.push({ type: 'output', text: result.stdout });
+      }
+      if (result.stderr || !result.ok) {
+        entries.push({
+          type: 'error',
+          text: result.stderr || `Process exited with code ${result.exitCode}`,
+        });
+      }
+      if (result.ok && !result.stdout && !result.stderr) {
+        entries.push({ type: 'output', text: '(program completed without printed output)' });
+      }
+
+      setTerminalHistory((prev) => [...prev, ...entries]);
+      onCommandRun?.(cmdLabel, [result.stdout, result.stderr].filter(Boolean).join('\n'));
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setIsRunningTerminal(false);
+    }
+  };
+
+  const handleRunActiveFile = async () => {
+    if (isRunningTerminal) return;
+    const ran = await runViaUnifiedTerminal({ action: 'run' });
+    if (!ran) {
+      if (isNativeSource) {
+        handleRunCProgram();
+      } else {
+        executeSimulatedFallback(activeFileName);
+      }
+    }
+  };
+
+  // Handle running code or terminal commands
+  const handleExecuteCommand = async (rawCmd: string) => {
+    const cmd = rawCmd.trim();
+    if (!cmd || isRunningTerminal) return;
+
+    setCommandHistory((prev) => [...prev, cmd]);
+    setHistoryIndex(-1);
     setTerminalInput('');
 
-    if (onCommandRun) {
-      onCommandRun(cmd, outText);
+    if (cmd === 'clear') {
+      setTerminalHistory([]);
+      return;
+    }
+
+    if (manifest.type === 'sql') {
+      handleExecuteSql(cmd);
+      return;
+    }
+
+    const ran = await runViaUnifiedTerminal({ action: 'command', command: cmd });
+    if (!ran) {
+      executeSimulatedFallback(cmd);
     }
   };
 
@@ -503,11 +558,12 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
 
           {isNativeSource ? (
             <button
-              onClick={handleRunCProgram}
-              className="px-2.5 py-1 rounded-md text-[11px] font-bold font-mono bg-emerald-600 hover:bg-emerald-700 text-white shadow-2xs flex items-center gap-1 transition-colors cursor-pointer"
+              onClick={handleRunActiveFile}
+              disabled={isRunningTerminal}
+              className="px-2.5 py-1 rounded-md text-[11px] font-bold font-mono bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white shadow-2xs flex items-center gap-1 transition-colors cursor-pointer"
             >
               <Play className="w-3 h-3 fill-current" />
-              <span>Run {isCppSource ? 'C++' : 'C'} Program</span>
+              <span>{isRunningTerminal ? 'Running...' : `Run ${isCppSource ? 'C++' : 'C'} Program`}</span>
             </button>
           ) : manifest.type === 'binary_search' ? (
             <>
@@ -554,11 +610,12 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
             </button>
           ) : (
             <button
-              onClick={() => handleExecuteCommand('import this')}
-              className="px-2.5 py-1 rounded-md text-[11px] font-bold font-mono bg-emerald-600 hover:bg-emerald-700 text-white shadow-2xs flex items-center gap-1 transition-colors cursor-pointer"
+              onClick={handleRunActiveFile}
+              disabled={isRunningTerminal}
+              className="px-2.5 py-1 rounded-md text-[11px] font-bold font-mono bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white shadow-2xs flex items-center gap-1 transition-colors cursor-pointer"
             >
               <Play className="w-3 h-3 fill-current" />
-              <span>Run REPL</span>
+              <span>{isRunningTerminal ? 'Running...' : 'Run File'}</span>
             </button>
           )}
         </div>
@@ -891,21 +948,18 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
                 <div className="flex items-center gap-1.5 text-slate-400">
                   <Terminal className="w-3.5 h-3.5 text-emerald-400" />
                   <span className="font-bold text-slate-200 text-xs">
-                    {isNativeSource ? `${isCppSource ? 'C++' : 'C'} Program Output` : isPythonRepl ? 'Python 3 REPL (Simulation)' : 'Bash Terminal (Simulation)'}
+                    {isNativeSource ? `${isCppSource ? 'C++' : 'C'} Program Output` : 'Unified Terminal'}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-1">
-                  {isNativeSource && (
-                    <>
-                      <button
-                        onClick={handleRunCProgram}
-                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] cursor-pointer"
-                      >
-                        Compile & Run
-                      </button>
-                    </>
-                  )}
+                  <button
+                    onClick={handleRunActiveFile}
+                    disabled={isRunningTerminal}
+                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-300 text-[10px] cursor-pointer"
+                  >
+                    {isRunningTerminal ? 'Running...' : isNativeSource ? 'Compile & Run' : 'Run File'}
+                  </button>
                   {isPythonRepl && (
                     <>
                       <button
@@ -944,7 +998,7 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
                     {item.type === 'input' ? (
                       <span className="text-emerald-400 font-semibold">{item.text}</span>
                     ) : item.type === 'error' ? (
-                      <span className="text-rose-400">{item.text}</span>
+                      <span className="text-rose-400 whitespace-pre-wrap">{item.text}</span>
                     ) : item.type === 'system' ? (
                       <span className="text-slate-500 whitespace-pre-wrap">{item.text}</span>
                     ) : (
@@ -986,19 +1040,14 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
                     }
                   }}
                   className="flex-1 bg-transparent text-slate-100 focus:outline-hidden text-xs font-mono"
-                  placeholder={
-                    isNativeSource
-                      ? `Run ${activeFileName} or enter ls/cat commands`
-                      : isPythonRepl
-                      ? 'print("..."), 10 / 3, "Python" * 3, import this'
-                      : 'clang hello.c -o hello, ./hello, ls'
-                  }
+                  placeholder={`Run ${activeFileName} or type any command (e.g. node, python, clang++, ls, cat, clear)`}
                 />
                 <button
                   type="submit"
-                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-bold cursor-pointer"
+                  disabled={isRunningTerminal}
+                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-300 text-[10px] font-bold cursor-pointer"
                 >
-                  Enter
+                  {isRunningTerminal ? '...' : 'Enter'}
                 </button>
               </form>
             </div>
