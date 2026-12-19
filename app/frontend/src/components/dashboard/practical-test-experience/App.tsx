@@ -453,6 +453,8 @@ export default function App({
   });
 
   const draftSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Set once the server workspace has been applied so a stale legacy draft can't overwrite it.
+  const workspaceRestored = useRef(false);
 
   const [lastSavedTimestamp, setLastSavedTimestamp] = useState<string>('just now');
   const [isHortBotOpen, setIsHortBotOpen] = useState(false);
@@ -640,10 +642,15 @@ export default function App({
   useEffect(() => {
     if (previewOnly || !practical?.id) return;
     let cancelled = false;
+    learningBoardsApi.getPracticalWorkspace(practical.id).then((workspace) => {
+      if (cancelled || !workspace?.files) return;
+      workspaceRestored.current = true;
+      setFilesContent((current) => ({ ...current, ...workspace.files }));
+    }).catch(() => { /* fall back to the legacy draft / local copy */ });
     learningBoardsApi.getPracticalProgress(practical.id).then(({ attempts, taskProgress }) => {
       if (cancelled) return;
       const latest = attempts[0];
-      if (latest?.files) {
+      if (latest?.files && !workspaceRestored.current) {
         try {
           const restored = typeof latest.files === 'string' ? JSON.parse(latest.files) : latest.files;
           if (restored && typeof restored === 'object') setFilesContent((current) => ({ ...current, ...restored }));
@@ -893,7 +900,7 @@ export default function App({
       if (practical?.id && !previewOnly) {
         if (draftSaveTimer.current) clearTimeout(draftSaveTimer.current);
         draftSaveTimer.current = setTimeout(() => {
-          void learningBoardsApi.recordPracticalAttempt(practical.id!, updated, 'in_progress', 'Draft saved from Practical Test.').catch(() => {});
+          void learningBoardsApi.savePracticalWorkspace(practical.id!, updated).catch(() => {});
         }, 900);
       }
       return updated;
@@ -903,6 +910,19 @@ export default function App({
   useEffect(() => () => {
     if (draftSaveTimer.current) clearTimeout(draftSaveTimer.current);
   }, []);
+
+  // A run may create, change or delete files (e.g. `echo hi > notes.txt`). The server has
+  // already saved them; mirror them into the editor and the local draft.
+  const handleWorkspaceFilesChanged = (changed: Record<string, string>, deleted: string[]) => {
+    setFilesContent((prev) => {
+      const next = { ...prev, ...changed };
+      for (const name of deleted) delete next[name];
+      try {
+        localStorage.setItem(`${STORAGE_KEY_PREFIX}files_${activeManifestId}`, JSON.stringify(next));
+      } catch { /* ignore */ }
+      return next;
+    });
+  };
 
   const handleCommandRun = (command: string, output: string) => {
     setExecutedCommands((prev) => [...prev, command]);
@@ -1744,6 +1764,8 @@ export default function App({
                           onSimulationCompleted={handleSimulationCompleted}
                           onBinaryAnswerGrade={practical?.id ? handleBinaryAnswerGrade : undefined}
                           lastSavedTimestamp={lastSavedTimestamp}
+                          practicalId={practical?.id && !previewOnly ? practical.id : undefined}
+                          onWorkspaceFilesChanged={handleWorkspaceFilesChanged}
                         />
                       </div>
 
@@ -1771,6 +1793,8 @@ export default function App({
                       onSimulationCompleted={handleSimulationCompleted}
                       onBinaryAnswerGrade={practical?.id ? handleBinaryAnswerGrade : undefined}
                       lastSavedTimestamp={lastSavedTimestamp}
+                      practicalId={practical?.id && !previewOnly ? practical.id : undefined}
+                      onWorkspaceFilesChanged={handleWorkspaceFilesChanged}
                     />
                   </div>
 

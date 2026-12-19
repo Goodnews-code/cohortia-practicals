@@ -19,6 +19,8 @@ import {
   Binary,
 } from 'lucide-react';
 
+import { learningBoardsApi } from '../../../../services/learningBoardsApi';
+
 interface PracticalWorkspaceProps {
   manifest: PracticalManifest;
   activeFileName: string;
@@ -28,6 +30,10 @@ interface PracticalWorkspaceProps {
   onSimulationCompleted?: (passed: boolean) => void;
   onBinaryAnswerGrade?: (taskId: string, answer: string) => Promise<boolean | null>;
   lastSavedTimestamp?: string;
+  /** Server practical id. When set, code runs in the learner's persistent server workspace. */
+  practicalId?: string;
+  /** Files created/changed/deleted by a run, so the editor and saved workspace stay in sync. */
+  onWorkspaceFilesChanged?: (changed: Record<string, string>, deleted: string[]) => void;
 }
 
 interface TerminalEntry {
@@ -76,6 +82,8 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
   onSimulationCompleted,
   onBinaryAnswerGrade,
   lastSavedTimestamp,
+  practicalId,
+  onWorkspaceFilesChanged,
 }) => {
   // If the course belongs to Scenario & Design, route to dedicated ScenarioDesignWorkspace
   if (manifest.categoryType === 'scenario_design') {
@@ -418,9 +426,60 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
     onCommandRun?.(cmd, outText);
   };
 
+  const renderTerminalResult = (
+    result: { ok: boolean; stdout: string; stderr: string; exitCode: number; executedCommand: string },
+    fallbackLabel: string,
+  ) => {
+    const cmdLabel = result.executedCommand || fallbackLabel;
+    const entries: TerminalEntry[] = [{ type: 'input', text: `$ ${cmdLabel}` }];
+    if (result.stdout) entries.push({ type: 'output', text: result.stdout });
+    if (result.stderr || !result.ok) {
+      entries.push({ type: 'error', text: result.stderr || `Process exited with code ${result.exitCode}` });
+    }
+    if (result.ok && !result.stdout && !result.stderr) {
+      entries.push({ type: 'output', text: '(program completed without printed output)' });
+    }
+    setTerminalHistory((prev) => [...prev, ...entries]);
+    onCommandRun?.(cmdLabel, [result.stdout, result.stderr].filter(Boolean).join('\n'));
+  };
+
+  /**
+   * Returns true when a real run happened (success OR failure). Returns false only for the
+   * legacy preview path below, where the caller may fall back to the local simulator.
+   * With a practicalId there is no simulator: failures are shown as real errors.
+   */
   const runViaUnifiedTerminal = async (payload: { action: 'run' | 'command'; command?: string }): Promise<boolean> => {
     setIsRunningTerminal(true);
     try {
+      if (practicalId) {
+        // Free hosting puts an idle runner to sleep; the first run can take about a minute.
+        const wakeNotice = setTimeout(() => {
+          setTerminalHistory((prev) => [...prev, { type: 'system', text: 'Starting the code runner... the first run after a quiet period can take up to a minute.' }]);
+        }, 5000);
+        try {
+          const result = await learningBoardsApi.execPracticalWorkspace(practicalId, {
+            files: filesContent,
+            activeFile: activeFileName,
+            action: payload.action,
+            command: payload.command,
+          });
+          renderTerminalResult(result, payload.command || activeFileName);
+          if (Object.keys(result.changedFiles).length || result.deletedFiles.length) {
+            onWorkspaceFilesChanged?.(result.changedFiles, result.deletedFiles);
+          }
+        } catch (error) {
+          setTerminalHistory((prev) => [
+            ...prev,
+            { type: 'input', text: `$ ${payload.command || activeFileName}` },
+            { type: 'error', text: error instanceof Error ? error.message : 'The code runner could not be reached.' },
+          ]);
+        } finally {
+          clearTimeout(wakeNotice);
+        }
+        return true;
+      }
+
+      // Preview/demo manifests without a server practical keep the dev-server endpoint.
       const terminalEndpoint = import.meta.env.VITE_TERMINAL_RUNNER_URL || '/api/terminal/run';
       const response = await fetch(terminalEndpoint, {
         method: 'POST',
@@ -432,40 +491,8 @@ export const PracticalWorkspace: React.FC<PracticalWorkspaceProps> = ({
           command: payload.command,
         }),
       });
-
-      const contentType = response.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
-        return false;
-      }
-
-      const result = (await response.json()) as {
-        ok: boolean;
-        stdout: string;
-        stderr: string;
-        exitCode: number;
-        executedCommand: string;
-      };
-
-      const cmdLabel = result.executedCommand || payload.command || activeFileName;
-      const entries: TerminalEntry[] = [
-        { type: 'input', text: `$ ${cmdLabel}` },
-      ];
-
-      if (result.stdout) {
-        entries.push({ type: 'output', text: result.stdout });
-      }
-      if (result.stderr || !result.ok) {
-        entries.push({
-          type: 'error',
-          text: result.stderr || `Process exited with code ${result.exitCode}`,
-        });
-      }
-      if (result.ok && !result.stdout && !result.stderr) {
-        entries.push({ type: 'output', text: '(program completed without printed output)' });
-      }
-
-      setTerminalHistory((prev) => [...prev, ...entries]);
-      onCommandRun?.(cmdLabel, [result.stdout, result.stderr].filter(Boolean).join('\n'));
+      if (!(response.headers.get('content-type') || '').includes('application/json')) return false;
+      renderTerminalResult(await response.json(), payload.command || activeFileName);
       return true;
     } catch {
       return false;

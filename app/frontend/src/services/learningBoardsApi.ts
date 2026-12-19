@@ -633,6 +633,44 @@ class LearningBoardsApiService {
     return data.data;
   }
 
+  /** Load the learner's persistent workspace (files + shell cwd) for a practical. */
+  async getPracticalWorkspace(practicalId: string): Promise<{ files: Record<string, string>; cwd: string; updatedAt: string } | null> {
+    const response = await fetchWithReadCache(`${API_ROOT}/learning/practical-workspace/${encodeURIComponent(practicalId)}`);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.success) return null;
+    return data.data || null;
+  }
+
+  /** Autosave the workspace files (one upserted row, not one row per save). */
+  async savePracticalWorkspace(practicalId: string, files: Record<string, string>): Promise<void> {
+    const response = await fetchWithReadCache(`${API_ROOT}/learning/practical-workspace/${encodeURIComponent(practicalId)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ files }),
+    });
+    if (!response.ok) throw new Error("Failed to save workspace");
+  }
+
+  /** Run the active file or a shell command in the learner's workspace on the isolated runner. */
+  async execPracticalWorkspace(
+    practicalId: string,
+    request: { files: Record<string, string>; action: 'run' | 'command'; activeFile: string; command?: string },
+  ): Promise<{
+    ok: boolean; stdout: string; stderr: string; exitCode: number; executedCommand: string; cwd: string;
+    changedFiles: Record<string, string>; deletedFiles: string[];
+  }> {
+    const response = await fetchWithReadCache(`${API_ROOT}/learning/practical-workspace/${encodeURIComponent(practicalId)}/exec`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.success) {
+      throw new Error(data.error || `Execution failed (${response.status})`);
+    }
+    return data.data;
+  }
+
   async executeNativePractical(
     files: Record<string, string>,
     activeFilePath: string,
