@@ -922,6 +922,21 @@ export const studentPracticalAttempts = sqliteTable('student_practical_attempts'
     .on(table.userId, table.practicalId, table.createdAt),
 }));
 
+// One persistent workspace per learner per practical. Holds the learner's files
+// and shell working directory so work continues across runs, devices and deploys.
+export const practicalWorkspaces = sqliteTable('practical_workspaces', {
+  id: text('id').primaryKey(),
+  userId: text('user_id').notNull(),
+  practicalId: text('practical_id').notNull(),
+  files: text('files').notNull().default('{}'),
+  cwd: text('cwd').notNull().default('.'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+}, (table) => ({
+  userPracticalUnique: uniqueIndex('practical_workspaces_user_practical_unique')
+    .on(table.userId, table.practicalId),
+}));
+
 export const studentPracticalProgress = sqliteTable('student_practical_progress', {
   id: text('id').primaryKey(),
   userId: text('user_id').notNull(),

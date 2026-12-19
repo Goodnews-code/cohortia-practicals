@@ -36,6 +36,7 @@
     "test:gemini-rotation": "node --test scripts/gemini-rotation.test.js",
     "db:import-hands-on-activities": "node scripts/import-hands-on-activities.js",
     "db:migrate-practical-identity": "node scripts/migrate-practical-identity.js",
+    "db:migrate-practical-workspaces": "node scripts/migrate-practical-workspaces.js",
     "db:verify-terminal-coding-lab-phase0": "node scripts/verify-terminal-coding-lab-phase0.js",
     "db:verify-terminal-coding-lab-phase1": "node scripts/verify-terminal-coding-lab-phase1.js",
     "db:verify-terminal-coding-lab-phase2": "node scripts/verify-terminal-coding-lab-phase2.js",

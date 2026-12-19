@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { db } from '../db/index.js';
-import { lessons, progress, catalogCourses, learningBoardCourses, learningBoardChapters, learningBoardScreens, learningBoardProgress, learningBoardPracticals, learningBoardPracticalFiles, learningBoardPracticalTasks, learningBoardPracticalTests, csAssessments, csAssessmentQuestions, studentPracticalAttempts, studentPracticalProgress, userActivityLog } from '../db/schema.js';
+import { lessons, progress, catalogCourses, learningBoardCourses, learningBoardChapters, learningBoardScreens, learningBoardProgress, learningBoardPracticals, learningBoardPracticalFiles, learningBoardPracticalTasks, learningBoardPracticalTests, csAssessments, csAssessmentQuestions, studentPracticalAttempts, studentPracticalProgress, practicalWorkspaces, userActivityLog } from '../db/schema.js';
 import { eq, and, inArray, desc } from 'drizzle-orm';
 import { v4 as uuidv4 } from 'uuid';
 import { sql } from 'drizzle-orm';
@@ -11,6 +11,7 @@ import { createNotification } from '../lib/notifications.js';
 import { evaluateAssessmentAnswer } from '../lib/deterministicAssessment.js';
 import { evaluatePracticalChecks, gradeBinaryConversionAnswer, practiceChecksForLearner, sanitizePracticalForLearner } from '../lib/practicalGrading.js';
 import { evaluateCloudPractical } from '../lib/cloudPracticalGrading.js';
+import { runInRunner, RunnerUnavailableError } from '../lib/runnerClient.js';
 import { mkdir, mkdtemp, readdir, readFile, stat, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -462,7 +463,10 @@ async function executeLocalPractical(request, trustedOptions = {}) {
   const isolatedExecutorConfigured = Boolean(
     process.env.COHORTIA_SANDBOX_EXECUTOR_URL && process.env.COHORTIA_SANDBOX_EXECUTOR_SECRET,
   );
-  if (!simulationMode && isolatedExecutorConfigured && (process.env.NODE_ENV === 'production'
+  // Never run learner code inside the API process (it holds every secret) unless a
+  // developer explicitly opts in outside production. An isolated executor, when
+  // configured, handles execution instead.
+  if (!simulationMode && (isolatedExecutorConfigured || process.env.NODE_ENV === 'production'
     || process.env.COHORTIA_ALLOW_UNSANDBOXED_NATIVE_EXECUTION !== 'true')) return null;
 
   const language = String(request.language || '').toLowerCase();
@@ -2346,6 +2350,130 @@ publicLearning.get('/boards/:courseId/:module/:chapter/:screen', authMiddleware,
       content: s.contentHtml ? { html: s.contentHtml, css: s.contentCss, json: s.contentJSON ? JSON.parse(s.contentJSON) : {} } : null,
     },
   });
+});
+
+
+// ---------------------------------------------------------------------------
+// Persistent per-practical workspaces + terminal execution.
+// Files live in the database (practical_workspaces); code runs in the separate
+// secret-free runner service, never in this process.
+// ---------------------------------------------------------------------------
+const WORKSPACE_MAX_FILES = 60;
+const WORKSPACE_MAX_BYTES = 2 * 1024 * 1024;
+const PRACTICAL_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const activeTerminalUsers = new Set();
+
+function cleanWorkspaceFiles(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const entries = Object.entries(input).filter(([name, content]) => name && typeof content === 'string');
+  if (entries.length > WORKSPACE_MAX_FILES) return null;
+  let total = 0;
+  const cleaned = {};
+  for (const [name, content] of entries) {
+    const normalized = name.replaceAll('\\', '/').replace(/^\/+/, '');
+    if (!normalized || normalized.length > 256 || normalized.includes('\0')
+      || normalized.split('/').some((part) => part === '..')) return null;
+    total += Buffer.byteLength(content, 'utf8');
+    cleaned[normalized] = content;
+  }
+  return total > WORKSPACE_MAX_BYTES ? null : cleaned;
+}
+
+async function loadWorkspace(userId, practicalId) {
+  const rows = await db.select().from(practicalWorkspaces)
+    .where(and(eq(practicalWorkspaces.userId, userId), eq(practicalWorkspaces.practicalId, practicalId)))
+    .limit(1);
+  const row = rows[0];
+  if (!row) return null;
+  let files = {};
+  try { files = JSON.parse(row.files) || {}; } catch { /* corrupt row: treat as empty */ }
+  return { files, cwd: row.cwd || '.', updatedAt: row.updatedAt };
+}
+
+async function saveWorkspace(userId, practicalId, files, cwd) {
+  const now = new Date().toISOString();
+  await db.insert(practicalWorkspaces).values({
+    id: uuidv4(), userId, practicalId, files: JSON.stringify(files), cwd, createdAt: now, updatedAt: now,
+  }).onConflictDoUpdate({
+    target: [practicalWorkspaces.userId, practicalWorkspaces.practicalId],
+    set: { files: JSON.stringify(files), cwd, updatedAt: now },
+  });
+  return now;
+}
+
+learning.get('/practical-workspace/:practicalId', async (c) => {
+  const practicalId = c.req.param('practicalId');
+  if (!PRACTICAL_ID_PATTERN.test(practicalId)) return c.json({ success: false, error: 'Invalid practicalId.' }, 400);
+  const accessResponse = await checkRequestPracticalAccess(c, { practicalId });
+  if (accessResponse) return accessResponse;
+  const workspace = await loadWorkspace(c.get('userId'), practicalId);
+  return c.json({ success: true, data: workspace });
+});
+
+// Autosave: replaces the previous per-keystroke "attempt" rows with one upserted row.
+learning.put('/practical-workspace/:practicalId', async (c) => {
+  const userId = c.get('userId');
+  const practicalId = c.req.param('practicalId');
+  if (!PRACTICAL_ID_PATTERN.test(practicalId)) return c.json({ success: false, error: 'Invalid practicalId.' }, 400);
+  const body = await c.req.json().catch(() => ({}));
+  const files = cleanWorkspaceFiles(body?.files);
+  if (!files) return c.json({ success: false, error: 'Invalid or oversized workspace files.' }, 400);
+  const accessResponse = await checkRequestPracticalAccess(c, { practicalId });
+  if (accessResponse) return accessResponse;
+  const existing = await loadWorkspace(userId, practicalId);
+  const updatedAt = await saveWorkspace(userId, practicalId, files, existing?.cwd || '.');
+  return c.json({ success: true, data: { updatedAt } });
+});
+
+learning.post('/practical-workspace/:practicalId/exec', async (c) => {
+  const userId = c.get('userId');
+  const practicalId = c.req.param('practicalId');
+  if (!PRACTICAL_ID_PATTERN.test(practicalId)) return c.json({ success: false, error: 'Invalid practicalId.' }, 400);
+  // No per-student request cap: every learner here has paid. Server protection comes from
+  // one-command-at-a-time per student plus the runner's time/memory/output limits.
+  const body = await c.req.json().catch(() => ({}));
+  const accessResponse = await checkRequestPracticalAccess(c, { practicalId });
+  if (accessResponse) return accessResponse;
+
+  // The editor is the source of truth for open files; fall back to the saved workspace.
+  const saved = await loadWorkspace(userId, practicalId);
+  const files = cleanWorkspaceFiles(body?.files) || saved?.files;
+  if (!files) return c.json({ success: false, error: 'No workspace files supplied.' }, 400);
+
+  if (activeTerminalUsers.has(userId)) {
+    return c.json({ success: false, error: 'A command is already running. Wait for it to finish.' }, 429);
+  }
+  activeTerminalUsers.add(userId);
+  try {
+    const result = await runInRunner({
+      files,
+      action: body?.action === 'run' ? 'run' : 'command',
+      activeFile: typeof body?.activeFile === 'string' ? body.activeFile : '',
+      command: typeof body?.command === 'string' ? body.command.slice(0, 2000) : '',
+      stdin: typeof body?.stdin === 'string' ? body.stdin : '',
+      cwd: saved?.cwd || '.',
+    });
+    const nextFiles = { ...files, ...(result.changedFiles || {}) };
+    for (const name of result.deletedFiles || []) delete nextFiles[name];
+    const savedFiles = cleanWorkspaceFiles(nextFiles);
+    if (savedFiles) await saveWorkspace(userId, practicalId, savedFiles, result.cwd || '.');
+    return c.json({
+      success: true,
+      data: {
+        ok: result.ok, stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode,
+        executedCommand: result.executedCommand, cwd: result.cwd || '.',
+        changedFiles: result.changedFiles || {}, deletedFiles: result.deletedFiles || [],
+      },
+    });
+  } catch (error) {
+    if (error instanceof RunnerUnavailableError) {
+      return c.json({ success: false, error: error.message }, 503);
+    }
+    console.error('[practical-terminal] exec failed:', error instanceof Error ? error.message : error);
+    return c.json({ success: false, error: 'Execution failed.' }, 500);
+  } finally {
+    activeTerminalUsers.delete(userId);
+  }
 });
 
 export {learning as protectedLearning};
