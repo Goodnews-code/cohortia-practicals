@@ -1,0 +1,43 @@
+# FREE-TIER layout. Render's free plan has no private services and free web services cannot
+# receive private-network traffic, so the runner is a second free *web* service reached over
+# its public HTTPS URL. It is protected by RUNNER_SECRET (Bearer token) and holds no other secrets.
+#
+# After the first deploy: copy the runner's public URL (https://cohortia-runner-xxxx.onrender.com)
+# into the API service's RUNNER_URL environment variable in the dashboard.
+services:
+  - type: web
+    name: cohortia-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./app/backend/Dockerfile
+    dockerContext: ./app
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Set DATABASE_URL, DATABASE_AUTH_TOKEN, JWT_SECRET, AI keys, etc. in the dashboard.
+      - key: RUNNER_URL
+        sync: false # paste the runner's public https URL
+      - key: RUNNER_SECRET
+        fromService:
+          type: web
+          name: cohortia-runner
+          envVarKey: RUNNER_SECRET
+
+  - type: web
+    name: cohortia-runner
+    runtime: docker
+    plan: free
+    dockerfilePath: ./app/runner/Dockerfile
+    dockerContext: ./app/runner
+    healthCheckPath: /health
+    envVars:
+      - key: RUNNER_SECRET
+        generateValue: true
+      # Free instances are small: run one job at a time and allow slower compiles.
+      - key: RUNNER_MAX_CONCURRENT
+        value: "1"
+      - key: RUNNER_MAX_QUEUE
+        value: "10"
+      - key: RUNNER_COMPILE_TIMEOUT_MS
+        value: "60000"

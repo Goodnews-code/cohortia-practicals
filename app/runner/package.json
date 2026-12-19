@@ -1,0 +1,13 @@
+{
+  "name": "cohortia-runner",
+  "version": "1.0.0",
+  "description": "Isolated code execution service for Cohortia practicals. Holds no application secrets.",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/sandbox.test.js"
+  }
+}

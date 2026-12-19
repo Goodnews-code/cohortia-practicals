@@ -1,0 +1,8 @@
+**/node_modules
+frontend
+docs
+runner
+**/.env
+**/.env.*
+!**/.env.example
+**/*.db
